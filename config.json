@@ -1,0 +1,35 @@
+{
+  "forum_base_url": "https://discuss.pytorch.kr",
+  "lookback_hours": 24,
+  "exclude_categories": [
+    "자유게시판"
+  ],
+  "exclude_pinned": true,
+  "max_posts": 10,
+  "body_max_chars": 1500,
+  "llm": {
+    "provider": "openai_compatible",
+    "base_url": "https://api.exaone.ai/v1",
+    "model": "k-exaone_v2.5",
+    "api_key_env": "LLM_API_KEY",
+    "temperature": 0.2,
+    "reasoning_effort": "low",
+    "max_tokens": 2500,
+    "concurrency": 1,
+    "request_interval_sec": 1.0,
+    "max_retries": 1
+  },
+  "quality_checks": {
+    "min_summary_length": 40,
+    "max_summary_length": 700,
+    "require_bullet_points": true,
+    "min_bullet_count": 2,
+    "forbidden_phrases": [
+      "요약할 수 없습니다",
+      "본문이 제공되지 않았",
+      "API error"
+    ]
+  },
+  "output_dir": "briefings",
+  "log_file": "logs/run_history.jsonl"
+}

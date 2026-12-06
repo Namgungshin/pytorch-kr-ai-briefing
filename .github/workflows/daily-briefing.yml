@@ -1,0 +1,56 @@
+name: Daily PyTorch Korea AI Briefing
+
+on:
+  schedule:
+    # UTC 00:00 = 한국 시간(KST) 매일 오전 9:00
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      lookback_hours:
+        description: '수집 기간 (시간, 기본 24)'
+        required: false
+        default: '24'
+      dry_run:
+        description: 'LLM 호출 없이 테스트 실행 (true/false)'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+jobs:
+  run-briefing:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run AI briefing pipeline
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          HOURS="${{ github.event.inputs.lookback_hours || '24' }}"
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            python main.py --hours "$HOURS" --dry-run
+          else
+            python main.py --hours "$HOURS"
+          fi
+
+      - name: Commit and push generated briefing & logs
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add briefings/ logs/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: daily PyTorch KR AI briefing ($(date -u +'%Y-%m-%d'))"
+            git push
+          else
+            echo "변경된 파일이 없습니다."
+          fi
