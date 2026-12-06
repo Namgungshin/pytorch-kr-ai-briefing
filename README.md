@@ -1,81 +1,124 @@
 # PyTorch Korea 데일리 AI 요약 브리핑 자동화
 
-파이토치 한국 사용자 모임([discuss.pytorch.kr](https://discuss.pytorch.kr))의 최근 24시간 신규 게시글을 매일 오전 9시(KST)에 자동 수집·필터링하고, Gemini API로 3줄 요약한 뒤 **자동 품질 검수(QC)**를 거쳐 마크다운 브리핑과 운영 로그를 발행하는 파이프라인입니다.
-
-> 외부 패키지 설치 없음: Python 표준 라이브러리만으로 동작하여 실행 속도가 빠르고 의존성 충돌이 없습니다.
+파이토치 한국 사용자 모임([discuss.pytorch.kr](https://discuss.pytorch.kr))의 최근 24시간 신규 글을 매일 오전 9시(KST)에 모아 AI로 3줄 요약하고, **자동 검수를 거친 결과만 `PASS`로 내보내는** 운영 파이프라인입니다. Python 표준 라이브러리만 씁니다.
 
 ---
 
-## 파이프라인 구조
+## 1. 배경
+
+- 매일 새 글을 직접 훑어보는 일은 반복 작업이고, 바쁜 날엔 빠뜨리게 된다.
+- AI 요약은 형식이 그럴듯해도 숫자를 바꾸거나 빈 결과를 내는 경우가 있어서 그대로 내보낼 수 없다.
+- API는 크레딧 소진·호출 한도 같은 이유로 언제든 멈출 수 있고, 멈췄을 때 **멈췄다는 사실이 결과에 드러나야** 한다.
+
+## 2. 구조
 
 ```mermaid
 flowchart LR
     A["GitHub Actions<br/>(매일 09:00 KST)"] --> B["Discourse JSON 수집<br/>(categories + latest)"]
     B --> C["필터링<br/>(created_at 24h / 카테고리 / 공지 제외)"]
-    C --> D["Gemini API 요약<br/>(실패 시 재시도)"]
-    D --> E["자동 품질 검수(QC)<br/>(길이·불릿·금지어 검증)"]
-    E --> F["briefings/YYYY-MM-DD.md<br/>+ logs/run_history.jsonl"]
-    E -. 선택 .-> G["Slack Webhook 알림"]
+    C --> D["LLM 요약<br/>(EXAONE k-exaone_v2.5, 실패 시 재시도)"]
+    D --> E["형식 검수<br/>(길이·불릿·금지어)"]
+    E --> F["내용 검수<br/>(요약 속 숫자 ↔ 원문 대조)"]
+    F --> G["briefings/YYYY-MM-DD.md<br/>+ logs/run_history.jsonl"]
+    D -. "API 실패 / 키 없음" .-> H["규칙 기반 대체 요약<br/>(FALLBACK 표시)"]
+    H --> G
+    G -. 선택 .-> I["Slack 알림"]
 ```
 
+LLM 제공자·모델·호출 간격·검수 기준은 모두 `config.json`에 있어서 코드를 고치지 않고 바꿀 수 있습니다.
+
+## 3. 자동 검수가 보는 것 / 사람이 봐야 하는 것
+
+| 영역 | 자동 검수 | 사람 |
+| --- | --- | --- |
+| 형식 | 길이 40~700자, 불릿 2개 이상, 거절·오류 문구 포함 여부 | — |
+| 숫자 | 요약에 나온 숫자가 원문(제목+본문)에 **있는지** | 숫자가 **맞게 쓰였는지**, 단위 변환이 맞는지 |
+| 출처 | AI 요약인지 대체 요약인지 구분해 표시 | — |
+| 의미 | — | 요약이 글의 요지를 제대로 잡았는지, 빠진 핵심이 없는지 |
+
+**검수 상태 3가지**
+
+| 상태 | 뜻 | 처리 |
+| --- | --- | --- |
+| `PASS` | AI 요약이 형식·숫자 검수를 모두 통과 | 그대로 발행 |
+| `CHECK NEEDED` | AI 요약이지만 검수에 걸림 (사유가 브리핑에 같이 표시됨) | 사람이 원문과 대조 |
+| `FALLBACK` | AI 요약이 아님. 원문 앞부분을 잘라 붙인 대체 요약 | 통과 건수에서 제외, 브리핑 상단에 경고 |
+
+형식 검수에 걸리면 한 번 재시도합니다. 숫자 대조에 걸린 경우는 재시도로 고쳐진다는 보장이 없어서 재시도하지 않고 바로 사람에게 넘깁니다.
+
+## 4. 운영 방법: 실행 → 결과 확인 → 보수
+
+1. **실행**: GitHub Actions가 매일 09:00(KST)에 돌리고, 결과를 자동 커밋합니다. 수동 실행도 가능합니다.
+2. **결과 확인**: 브리핑 상단의 `PASS / CHECK NEEDED / FALLBACK` 건수와 `logs/run_history.jsonl`의 `qc_warnings`를 봅니다. `CHECK NEEDED`는 원문과 대조합니다.
+3. **보수**: 같은 실패가 반복되면 원인을 나눠 보고 `config.json`(모델, 호출 간격, 토큰 한도, 검수 기준)이나 코드를 고칩니다. 아래 보수 이력에 기록합니다.
+
+## 5. 운영 기록
+
+`logs/run_history.jsonl` 기준 (2026-12-06 하루, 총 6회 실행)
+
+| 실행 시각 (KST) | 상황 | 결과 |
+| --- | --- | --- |
+| 18:23 | 파이프라인 점검(`--dry-run`) | 4건 모두 대체 요약 |
+| 19:46 | API 키 없이 실행 | 4건 모두 대체 요약 |
+| 19:47 | Gemini API 호출 | 4건 `HTTP 402` (크레딧 소진) |
+| 20:05 | EXAONE 병렬 호출 | 3건 `HTTP 429`, 1건 빈 출력 |
+| 20:07 | 순차 호출 + 토큰 조정 후 | AI 요약 4/4 형식 검수 통과 |
+| 20:33 | GitHub Actions 수동 실행 | AI 요약 4/4 형식 검수 통과 |
+
+- 18:23, 19:46 로그에는 `qc_passed: 4`로 남아 있지만, 이는 대체 요약이 통과로 집계되던 이전 로직의 결과입니다. 지금 로직이라면 `FALLBACK` 4건입니다. 로그는 기록 그대로 두었습니다.
+- 숫자 대조 검사를 추가한 뒤 기존 AI 요약 4건에 돌려 보니 1건이 걸렸습니다. 원문 "컨텍스트 262,144 토큰"을 요약이 "262K 컨텍스트"로 줄여 쓴 경우로, 내용은 맞지만 사람이 확인해야 하는 단위 변환입니다.
+- 정기 실행(매일 09:00) 기록이 쌓이면 "N일 운영 / M건 요약 / PASS 비율 / 실패 유형별 건수"를 이 표에 채웁니다.
+
+## 6. 보수 이력
+
+| 날짜 | 증상 | 원인 | 조치 |
+| --- | --- | --- | --- |
+| 2026-12-06 | 오래된 글(분실물 문의 등)이 신규 브리핑에 섞임 | `latest.json`이 최초 작성 시각이 아니라 최근 댓글 시각(`last_posted_at`) 기준으로 정렬됨 | `created_at` 기준 24시간 필터와 `exclude_categories` 도입 |
+| 2026-12-06 | Gemini 호출 4건 모두 `HTTP 402` | 크레딧 소진. 단일 벤더에 묶여 있어 자동화 전체가 멈춤 | `config.json`에서 제공자를 고르는 구조로 바꾸고 EXAONE(`k-exaone_v2.5`, OpenAI 호환 API)으로 전환 |
+| 2026-12-06 | EXAONE 병렬 호출 중 3건 `HTTP 429`, 1건 빈 출력 | ① 동시 요청 한도 초과 ② 추론 토큰(`reasoning_tokens`)이 `max_tokens: 1500`을 다 써서 본문이 비어 있음 | `concurrency: 1`, `request_interval_sec: 1.0`, `reasoning_effort: "low"`, `max_tokens: 2500` → 4/4 통과 |
+| 2026-12-06 | API 키가 없을 때 대체 요약이 `PASS`로 표시됨 | 대체 요약도 형식 검수만 통과하면 `PASS`로 집계 | 대체 요약은 항상 `FALLBACK`으로 표시하고 통과 건수에서 제외, 브리핑에 요약 방식 표시 |
+| 2026-12-06 | 검수가 형식만 보고 내용은 보지 않음 | 길이·불릿·금지어만 검사 | 요약 속 숫자를 원문과 대조하는 검사 추가, 걸리면 `CHECK NEEDED` |
+
+## 7. 남은 과제
+
+- **사실 검증은 자동으로 하지 않습니다.** 숫자 대조는 "원문에 없는 숫자"를 찾을 뿐, 숫자가 맞게 쓰였는지나 문장의 의미가 맞는지는 판단하지 않습니다.
+- **단위 변환은 오탐이 납니다.** `262,144` → `262K`처럼 맞게 줄여 쓴 경우도 `CHECK NEEDED`가 됩니다. 사람이 확인하는 쪽이 안전하다고 보고 그대로 두었습니다.
+- **실패해도 작업은 성공으로 끝납니다.** 402가 나도 GitHub Actions는 초록색이고 Slack에는 건수만 갑니다. `FALLBACK`·`CHECK NEEDED`가 있으면 작업을 실패로 표시하는 방안을 검토 중입니다.
+- **신규 글 누락 가능성**: `latest.json` 첫 페이지(30건)만 봅니다. 댓글이 많은 날엔 새 글이 첫 페이지 밖으로 밀릴 수 있습니다.
+- **같은 날 재실행하면 브리핑 파일을 덮어씁니다.** 로그는 실행마다 한 줄씩 쌓입니다.
+- **운영 기간이 짧습니다.** 아직 하루치 기록뿐이라 정기 실행으로 기록을 쌓는 중입니다.
+
 ---
 
-## 운영·품질 관리 설계 포인트
+## 실행 방법
 
-1. **설정과 코드의 분리 (`config.json`)**
-   - 수집 기간(`lookback_hours`), 제외 카테고리(`exclude_categories`), LLM 모델명·온도, 품질 검수 기준을 JSON 파일로 분리해 코드 수정 없이 운영 정책을 조정할 수 있습니다.
-2. **자동 품질 검수(QC) 및 재시도**
-   - AI 요약 결과가 기준(최소/최대 글자 수, 불릿 개수, 오류/거절 문구 포함 여부)을 통과하지 못하면 자동 재시도하고, 최종 실패 시 `CHECK NEEDED` 배지와 경고를 기록합니다.
-3. **구조화된 운영 로그 (`logs/run_history.jsonl`)**
-   - 매 실행마다 스캔 건수, 필터 제외 건수, 본문 수집 오류, QC 통과/실패 건수, 소요 시간을 JSONL로 누적해 운영 상태를 모니터링할 수 있습니다.
+### 로컬
 
----
+```bash
+# 1) API 호출 없이 파이프라인 점검 (모든 항목이 FALLBACK으로 나옴)
+python3 main.py --dry-run
+
+# 2) 실제 AI 요약 실행 (.env.example을 .env로 복사하고 LLM_API_KEY 입력)
+python3 main.py
+
+# 3) 최근 72시간 글까지 모아서 실행
+python3 main.py --hours 72
+```
+
+### GitHub Actions (매일 자동 실행)
+
+1. 저장소 **Settings → Secrets and variables → Actions → New repository secret**에서 `LLM_API_KEY`를 등록합니다. (EXAONE API 키)
+   - *(선택)* Slack 알림: `SLACK_WEBHOOK_URL`
+   - *(선택)* `config.json`에서 `provider`를 `gemini`로 바꿀 경우에만 `GEMINI_API_KEY`와 `api_key_env` 변경이 필요합니다.
+2. **Actions** 탭 → **Daily PyTorch Korea AI Briefing** → **Run workflow**로 한 번 수동 실행해 봅니다.
+3. 이후 매일 09:00(KST)에 `briefings/`와 `logs/`가 자동 커밋됩니다.
 
 ## 파일 구성
 
 | 파일 | 역할 |
 | --- | --- |
-| `config.json` | 수집 주기, 제외 카테고리, LLM 및 품질 검수 기준 설정 |
-| `main.py` | 수집 → 필터 → 요약 → QC → 마크다운/로그 생성 메인 스크립트 |
-| `.github/workflows/daily-briefing.yml` | 매일 KST 09:00 자동 실행 + 수동 실행 + 자동 커밋 워크플로우 |
-| `briefings/` | 날짜별 생성된 마크다운 브리핑 저장소 |
-| `logs/run_history.jsonl` | 실행 이력·오류·품질 검수 로그 |
-
----
-
-## 로컬 실행 방법
-
-```bash
-# 1) API 키 없이 파이프라인 동작 테스트 (규칙 기반 fallback 요약)
-python3 main.py --dry-run
-
-# 2) Gemini API 키를 연결해 실제 AI 요약 실행
-export GEMINI_API_KEY="여기에_발급받은_키"
-python3 main.py
-
-# 3) 최근 72시간 글까지 모아서 테스트
-python3 main.py --hours 72
-```
-
----
-
-## GitHub Actions 자동 실행 설정 (무료)
-
-1. GitHub에 새 저장소(Public 또는 Private)를 만들고 이 폴더를 푸시합니다.
-2. Google AI Studio에서 무료 `GEMINI_API_KEY`를 발급받습니다.
-3. GitHub 저장소의 **Settings → Secrets and variables → Actions → New repository secret**에서:
-   - Name: `GEMINI_API_KEY`
-   - Secret: 발급받은 API 키 입력
-   - *(선택)* 슬랙 알림도 받고 싶다면 `SLACK_WEBHOOK_URL` 추가
-4. **Actions** 탭 → **Daily PyTorch Korea AI Briefing** → **Run workflow**로 수동 테스트를 1회 실행합니다.
-5. 이후 매일 오전 9시(KST)마다 자동으로 `briefings/`와 `logs/`가 커밋됩니다.
-
----
-
-## 운영 트러블슈팅 & 개선 기록
-
-| 날짜 | 발견한 문제 | 원인 분석 | 개선 조치 |
-| --- | --- | --- | --- |
-| 2026-12-06 | 오래된 게시글(예: 분실물 문의 등)이 신규 브리핑에 섞임 | Discourse `latest.json`이 최초 작성 시각이 아니라 최근 댓글 시각(`last_posted_at`) 기준으로 정렬됨 | `created_at` 기준 24시간 필터와 `exclude_categories` 설정을 도입해 신규 기술 글만 선별 |
-| 2026-12-06 | Gemini API 호출 시 `HTTP 402` 크레딧 소진 오류 발생 | 단일 LLM 벤더에 종속되어 장애 시 자동화 전체가 폴백 상태로만 동작 | `config.json` 기반 멀티 프로바이더(Gemini / OpenAI 호환 API) 구조로 확장해 EXAONE API(`k-exaone_v2.5`)로 즉시 전환 |
-| 2026-12-06 | EXAONE 병렬 호출 시 `HTTP 429` 및 요약 길이 0건(빈 출력) 발생 | ① API 동시 요청 제한 초과, ② 추론 모델의 `reasoning_tokens`가 `max_tokens(1500)`을 모두 소진 | `concurrency: 1` + `request_interval_sec: 1.0`으로 순차 제어하고 `reasoning_effort: "low"`, `max_tokens: 2500` 적용 → **QC 4/4건 통과** |
+| `config.json` | 수집 기간, 제외 카테고리, LLM 설정, 검수 기준 |
+| `main.py` | 수집 → 필터 → 요약 → 형식·내용 검수 → 마크다운/로그 생성 |
+| `.github/workflows/daily-briefing.yml` | 매일 09:00 KST 자동 실행 + 수동 실행 + 결과 자동 커밋 |
+| `briefings/` | 날짜별 브리핑 |
+| `logs/run_history.jsonl` | 실행마다 수집 건수, 검수 상태별 건수, 실패 사유, 소요 시간 |

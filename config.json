@@ -24,6 +24,7 @@
     "max_summary_length": 700,
     "require_bullet_points": true,
     "min_bullet_count": 2,
+    "check_numbers_in_source": true,
     "forbidden_phrases": [
       "요약할 수 없습니다",
       "본문이 제공되지 않았",

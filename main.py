@@ -237,7 +237,8 @@ def call_llm_api(prompt: str, llm_cfg: dict[str, Any], api_key: str) -> str:
 
 
 def extractive_fallback_summary(post: dict[str, Any]) -> str:
-    """GEMINI_API_KEY가 없거나 --dry-run일 때 파이프라인 검증용으로 사용하는 규칙 기반 요약"""
+    """API 키가 없거나, --dry-run이거나, LLM 호출이 모두 실패했을 때 쓰는 규칙 기반 대체 요약.
+    AI 요약이 아니므로 결과에는 항상 FALLBACK으로 표시하고 검수 통과 건수에서 뺀다."""
     body = post["body"]
     sentences = [s.strip() for s in re.split(r"(?<=[.!?다])\s+", body) if len(s.strip()) > 15]
     picks = sentences[:3] if sentences else [body[:200] or post["title"]]
@@ -268,26 +269,57 @@ def validate_summary(summary: str, qc_cfg: dict[str, Any]) -> tuple[bool, list[s
     return (len(issues) == 0), issues
 
 
+NUMBER_PATTERN = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def normalize_number(token: str) -> str:
+    """'1,500' -> '1500'. 소수점은 그대로 둔다."""
+    return re.sub(r",(?=\d{3}\b)", "", token)
+
+
+def check_numbers_in_source(summary: str, source: str) -> list[str]:
+    """내용 검수: 요약에 나온 숫자가 원문 본문(+제목)에도 있는지 대조한다.
+    원문에 없는 숫자는 AI가 지어냈거나 단위를 바꿨을 수 있으므로 사람이 확인하도록 돌린다.
+    숫자가 맞는지까지는 판단하지 않는다(사실 검증은 사람 몫)."""
+    source_numbers = {normalize_number(n) for n in NUMBER_PATTERN.findall(source)}
+    missing: list[str] = []
+    for token in NUMBER_PATTERN.findall(summary):
+        num = normalize_number(token)
+        if num not in source_numbers and num not in missing:
+            missing.append(num)
+    return missing
+
+
 def summarize_with_qc(
     post: dict[str, Any],
     config: dict[str, Any],
     api_key: str | None,
     dry_run: bool,
 ) -> dict[str, Any]:
+    """결과 status는 셋 중 하나:
+    - PASS: AI 요약이 형식 검수와 숫자 대조를 모두 통과
+    - CHECK NEEDED: AI 요약이지만 검수에 걸림 → 사람이 확인
+    - FALLBACK: AI 요약이 아님(규칙 기반 대체 요약). 형식이 맞아도 PASS로 세지 않는다
+    """
     llm_cfg = config.get("llm", {})
     qc_cfg = config.get("quality_checks", {})
     max_retries = int(llm_cfg.get("max_retries", 1))
 
-    if dry_run or not api_key:
+    def _fallback(reason_mode: str, reason_issues: list[str], retries: int) -> dict[str, Any]:
         summary = extractive_fallback_summary(post)
-        passed, issues = validate_summary(summary, qc_cfg)
         return {
             "summary": summary,
-            "mode": "dry-run" if dry_run else "fallback-no-api-key",
-            "qc_passed": passed,
-            "qc_issues": issues,
-            "retries": 0,
+            "mode": reason_mode,
+            "status": "FALLBACK",
+            "qc_passed": False,
+            "qc_issues": ["AI 요약 아님(규칙 기반 대체 요약)"] + reason_issues,
+            "retries": retries,
         }
+
+    if dry_run:
+        return _fallback("fallback-dry-run", [], 0)
+    if not api_key:
+        return _fallback("fallback-no-api-key", ["API 키 없음"], 0)
 
     prompt = build_summary_prompt(post)
     last_summary = ""
@@ -301,9 +333,22 @@ def summarize_with_qc(
             summary = call_llm_api(prompt, llm_cfg, api_key)
             passed, issues = validate_summary(summary, qc_cfg)
             if passed:
+                # 형식 검수 통과 후 내용 검수(숫자 대조). 재시도하지 않고 사람에게 넘긴다.
+                if qc_cfg.get("check_numbers_in_source", True):
+                    missing = check_numbers_in_source(summary, f"{post['title']} {post['body']}")
+                    if missing:
+                        return {
+                            "summary": summary,
+                            "mode": model_label,
+                            "status": "CHECK NEEDED",
+                            "qc_passed": False,
+                            "qc_issues": [f"원문에 없는 숫자: {', '.join(missing)}"],
+                            "retries": attempt,
+                        }
                 return {
                     "summary": summary,
                     "mode": model_label,
+                    "status": "PASS",
                     "qc_passed": True,
                     "qc_issues": [],
                     "retries": attempt,
@@ -314,15 +359,24 @@ def summarize_with_qc(
             last_issues = [f"LLM 호출 오류: {exc}"]
 
     if not last_summary:
-        last_summary = extractive_fallback_summary(post)
+        # LLM이 한 번도 결과를 주지 못함 → 대체 요약으로 채우되 FALLBACK으로 표시
+        return _fallback("fallback-after-llm-error", last_issues, max_retries)
 
     return {
         "summary": last_summary,
         "mode": model_label,
+        "status": "CHECK NEEDED",
         "qc_passed": False,
         "qc_issues": last_issues,
         "retries": max_retries,
     }
+
+
+def count_statuses(items: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {"PASS": 0, "CHECK NEEDED": 0, "FALLBACK": 0}
+    for item in items:
+        counts[item["status"]] += 1
+    return counts
 
 
 def render_markdown(
@@ -331,16 +385,24 @@ def render_markdown(
     stats: dict[str, int],
     items: list[dict[str, Any]],
 ) -> str:
-    qc_pass_count = sum(1 for item in items if item["qc_passed"])
+    counts = count_statuses(items)
     lines = [
         f"# PyTorch Korea 데일리 AI 브리핑 ({date_str})",
         "",
         f"> 수집 기준: 최근 {lookback_hours}시간 이내 최초 작성 글 (`created_at` 기준)",
-        f"> 실행 요약: 전체 스캔 {stats['scanned']}건 | 필터 제외 {stats['skipped_old'] + stats['skipped_pinned'] + stats['skipped_category']}건 | 브리핑 대상 {len(items)}건 | 품질 검수 통과 {qc_pass_count}/{len(items)}건",
+        f"> 실행 요약: 전체 스캔 {stats['scanned']}건 | 필터 제외 {stats['skipped_old'] + stats['skipped_pinned'] + stats['skipped_category']}건 | 브리핑 대상 {len(items)}건",
+        f"> 검수 결과: `PASS` {counts['PASS']}건 | `CHECK NEEDED` {counts['CHECK NEEDED']}건 | `FALLBACK`(AI 요약 아님) {counts['FALLBACK']}건",
         "",
         "---",
         "",
     ]
+    if counts["FALLBACK"]:
+        lines.extend(
+            [
+                "> ⚠️ 이 브리핑에는 AI가 쓰지 않은 규칙 기반 대체 요약이 섞여 있습니다. `FALLBACK` 항목은 원문 앞부분을 잘라 붙인 것입니다.",
+                "",
+            ]
+        )
 
     if not items:
         lines.append("최근 24시간 이내에 조건에 맞는 신규 글이 없습니다.")
@@ -348,11 +410,10 @@ def render_markdown(
 
     for idx, item in enumerate(items, start=1):
         post = item["post"]
-        badge = "PASS" if item["qc_passed"] else "CHECK NEEDED"
         lines.extend(
             [
                 f"## {idx}. [{post['category']}] {post['title']}",
-                f"- **작성 시각**: {post['created_at_kst']} KST | **조회수**: {post['views']} | **좋아요**: {post['like_count']} | **검수 상태**: `{badge}`",
+                f"- **작성 시각**: {post['created_at_kst']} KST | **조회수**: {post['views']} | **좋아요**: {post['like_count']} | **검수 상태**: `{item['status']}` | **요약 방식**: `{item['mode']}`",
                 f"- **원문 링크**: {post['url']}",
                 "",
                 item["summary"],
@@ -367,7 +428,11 @@ def render_markdown(
 
 
 def send_slack_notification(webhook_url: str, date_str: str, items: list[dict[str, Any]]) -> None:
-    header = f"*PyTorch Korea 데일리 AI 브리핑 ({date_str})* — 신규 글 {len(items)}건\n"
+    counts = count_statuses(items)
+    header = (
+        f"*PyTorch Korea 데일리 AI 브리핑 ({date_str})* — 신규 글 {len(items)}건\n"
+        f"검수: PASS {counts['PASS']} / CHECK NEEDED {counts['CHECK NEEDED']} / FALLBACK {counts['FALLBACK']}\n"
+    )
     body_lines = [
         f"• <{item['post']['url']}|[{item['post']['category']}] {item['post']['title']}>"
         for item in items
@@ -418,8 +483,7 @@ def main() -> int:
 
     def _process(post: dict[str, Any]) -> dict[str, Any]:
         res = summarize_with_qc(post, config, api_key, args.dry_run)
-        status = "PASS" if res["qc_passed"] else "CHECK NEEDED"
-        print(f"  - [{post['id']}] {status} ({res['mode']})", flush=True)
+        print(f"  - [{post['id']}] {res['status']} ({res['mode']})", flush=True)
         return {"post": post, **res}
 
     if concurrency == 1:
@@ -447,6 +511,7 @@ def main() -> int:
             slack_status = f"failed: {exc}"
 
     duration_sec = round(time.time() - start_ts, 2)
+    counts = count_statuses(items)
     log_record = {
         "run_at_kst": now_kst.isoformat(),
         "date": date_str,
@@ -454,10 +519,13 @@ def main() -> int:
         "dry_run": args.dry_run,
         "api_key_present": bool(api_key),
         "stats": stats,
-        "qc_passed": sum(1 for i in items if i["qc_passed"]),
-        "qc_failed": sum(1 for i in items if not i["qc_passed"]),
+        # qc_passed: AI 요약이 검수를 통과한 건수만. 대체 요약(fallback)은 여기 들어가지 않는다.
+        "qc_passed": counts["PASS"],
+        "qc_failed": counts["CHECK NEEDED"] + counts["FALLBACK"],
+        "check_needed": counts["CHECK NEEDED"],
+        "fallback": counts["FALLBACK"],
         "qc_warnings": [
-            {"post_id": i["post"]["id"], "issues": i["qc_issues"]}
+            {"post_id": i["post"]["id"], "status": i["status"], "mode": i["mode"], "issues": i["qc_issues"]}
             for i in items
             if i["qc_issues"]
         ],
@@ -468,7 +536,10 @@ def main() -> int:
     append_run_log(base_dir / config.get("log_file", "logs/run_history.jsonl"), log_record)
 
     print(f"[완료] 브리핑 생성: {output_path}")
-    print(f"[요약] 대상 {len(items)}건 | 검수 통과 {log_record['qc_passed']}건 | 소요 {duration_sec}s")
+    print(
+        f"[요약] 대상 {len(items)}건 | PASS {counts['PASS']} | CHECK NEEDED {counts['CHECK NEEDED']} "
+        f"| FALLBACK {counts['FALLBACK']} | 소요 {duration_sec}s"
+    )
     return 0
 
 
