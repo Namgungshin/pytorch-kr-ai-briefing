@@ -1,0 +1,25 @@
+{
+  "forum_base_url": "https://discuss.pytorch.kr",
+  "lookback_hours": 24,
+  "exclude_categories": ["자유게시판"],
+  "exclude_pinned": true,
+  "max_posts": 10,
+  "body_max_chars": 1500,
+  "claude": {
+    "model": "claude-haiku-5-5",
+    "max_tokens": 2000,
+    "effort": "low",
+    "max_retries": 1,
+    "request_interval_sec": 1.0
+  },
+  "qc": {
+    "min_bullets": 2,
+    "max_bullets": 4,
+    "min_bullet_chars": 10,
+    "max_bullet_chars": 200,
+    "check_numbers_in_source": true,
+    "forbidden_phrases": ["요약할 수 없습니다", "본문이 제공되지 않았", "죄송합니다"]
+  },
+  "output_dir": "briefings",
+  "log_file": "logs/run_history.jsonl"
+}

@@ -1,0 +1,49 @@
+name: Daily PyTorch KR AI Briefing
+
+on:
+  schedule:
+    - cron: '0 0 * * *'   # UTC 00:00 = 한국 시간 매일 오전 9시
+  workflow_dispatch:
+    inputs:
+      lookback_hours:
+        description: '수집 기간(시간)'
+        required: false
+        default: '24'
+
+permissions:
+  contents: write
+
+jobs:
+  briefing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: pip install -r requirements-dev.txt
+
+      - name: Test (검수 규칙 테스트, 인터넷·API 없이)
+        run: python -m pytest -q
+
+      - name: Run briefing
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python main.py --hours "${{ github.event.inputs.lookback_hours || '24' }}"
+
+      # 실행이 실패해도 그날의 브리핑과 기록은 남긴다 (실패 원인이 기록에 들어 있음)
+      - name: Commit briefing and log
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add briefings/ logs/ 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "변경 없음"
+          else
+            git commit -m "chore: daily briefing $(TZ=Asia/Seoul date +'%Y-%m-%d')"
+            git push
+          fi
